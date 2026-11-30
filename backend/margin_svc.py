@@ -17,6 +17,7 @@ from policies import (
     should_liquidate,
     used_margin,
 )
+from recon_svc import edge_status_by_sleeve
 
 router = APIRouter(prefix="/api/margin", tags=["margin"])
 
@@ -31,7 +32,18 @@ class EnqueueLiqBody(BaseModel):
 @router.get("/states")
 def list_states(user=Depends(current_user)):
     with connect() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM margin_states ORDER BY sleeve_id").fetchall()]
+        rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM margin_states ORDER BY sleeve_id").fetchall()
+        ]
+        # 仓位边对账（假灯另挂 recon 服务实账核对）：缺仓位边的簿不得假绿
+        edges = edge_status_by_sleeve(conn)
+        for row in rows:
+            edge = edges.get(
+                row["sleeve_id"], {"pos_edge_status": "synced", "pos_edge_divergence": 0.0}
+            )
+            row.update(edge)
+        return rows
 
 
 @router.post("/recompute/{sleeve_id}")

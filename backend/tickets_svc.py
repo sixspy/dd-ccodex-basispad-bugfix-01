@@ -10,6 +10,7 @@ from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
 from models import ORDER_TYPES, SIDES, TICKET_STATUSES
 from policies import assert_writable_role, notional, round_px, round_qty
+from recon_svc import position_recon
 
 router = APIRouter(prefix="/api/tickets", tags=["tickets"])
 
@@ -48,7 +49,16 @@ def get_ticket(tid: int, user=Depends(current_user)):
         if not row:
             raise HTTPException(404, "委托不存在")
         fills = [dict(r) for r in conn.execute("SELECT * FROM fills WHERE ticket_id=?", (tid,)).fetchall()]
-        return {**dict(row), "fills": fills}
+        # 成交与仓位同票可对：带出本委托所在 (簿,标的) 的仓位边对账
+        pair = next(
+            (
+                r
+                for r in position_recon(conn)
+                if r["sleeve_id"] == row["sleeve_id"] and r["instrument_id"] == row["instrument_id"]
+            ),
+            None,
+        )
+        return {**dict(row), "fills": fills, "pos_edge": pair}
 
 
 @router.post("")

@@ -44,3 +44,10 @@ python scripts/count_loc.py
 - 中心化所行情桥（`cex_bridge`）
 
 接口固定返回 501，题面可点名。
+
+## 修复台账
+
+- BUGFIX-01「撮合成功漏写仓位边」（案签：撮合漏仓埋雷案，修复枪 basispad-bugfix-01）：
+  修复说明见 `docs/BUGFIX-01_match_pos_edge.md`；红测 `tests/bug_match_pos_red.py`、
+  `tests/bug_match_margin_fake.py`、`tests/bug_match_race.py`；锁压脚本
+  `scripts/duel_match_pos_pack.py`。

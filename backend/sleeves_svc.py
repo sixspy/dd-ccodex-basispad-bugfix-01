@@ -10,6 +10,7 @@ from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
 from models import SLEEVE_STATUSES
 from policies import assert_writable_role
+from recon_svc import edge_status_by_sleeve, position_recon
 
 router = APIRouter(prefix="/api/sleeves", tags=["sleeves"])
 
@@ -40,7 +41,15 @@ def list_sleeves(status: str | None = None, user=Depends(current_user)):
         args.append(status)
     sql += " ORDER BY id"
     with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+        # 仓位边对账（recon 实账）：缺边簿在列表即曝光
+        edges = edge_status_by_sleeve(conn)
+        for row in rows:
+            edge = edges.get(
+                row["id"], {"pos_edge_status": "synced", "pos_edge_divergence": 0.0}
+            )
+            row.update(edge)
+        return rows
 
 
 @router.get("/{sid}")
@@ -56,7 +65,9 @@ def get_sleeve(sid: int, user=Depends(current_user)):
         margin = row_to_dict(
             conn.execute("SELECT * FROM margin_states WHERE sleeve_id=?", (sid,)).fetchone()
         )
-        return {**dict(row), "positions": positions, "margin": margin}
+        # 本簿全部 (簿,标的) 仓位边对账明细
+        pos_edge = [r for r in position_recon(conn) if r["sleeve_id"] == sid]
+        return {**dict(row), "positions": positions, "margin": margin, "pos_edge": pos_edge}
 
 
 @router.post("")

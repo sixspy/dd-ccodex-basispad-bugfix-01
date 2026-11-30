@@ -17,6 +17,7 @@ from locks import router as locks_router
 from margin_svc import router as margin_router
 from marks_svc import router as marks_router
 from matcher_svc import router as matcher_router
+from recon_svc import router as recon_router
 from risk_svc import router as risk_router
 from settle_svc import router as settle_router
 from sleeves_svc import router as sleeves_router
@@ -43,6 +44,7 @@ for r in (
     sleeves_router,
     tickets_router,
     matcher_router,
+    recon_router,
     funding_router,
     marks_router,
     margin_router,

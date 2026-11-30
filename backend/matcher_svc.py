@@ -1,6 +1,7 @@
 """纸面撮合与成交回写。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -44,12 +45,7 @@ def _refresh_margin(conn, sleeve_id: int, leverage: float = 1.0) -> None:
         mark = mark_row["mark"] if mark_row else p["avg_entry"]
         used += used_margin(p["qty"], mark, leverage)
         upnl += p["qty"] * (mark - p["avg_entry"])
-    equity = sleeve["base_equity"] + upnl
-    for f in conn.execute(
-        "SELECT COALESCE(SUM(realized_pnl),0) s FROM positions WHERE sleeve_id=?", (sleeve_id,)
-    ):
-        equity = sleeve["base_equity"] + f["s"] + upnl
-    # 用仓位已实现 + 未实现近似
+    # 权益 = 基准权益 + 仓位已实现 + 未实现
     realized = conn.execute(
         "SELECT COALESCE(SUM(realized_pnl),0) s FROM positions WHERE sleeve_id=?", (sleeve_id,)
     ).fetchone()["s"]
@@ -71,11 +67,35 @@ def _refresh_margin(conn, sleeve_id: int, leverage: float = 1.0) -> None:
 
 @router.post("/match")
 def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))):
+    """撮合成功必须同票写仓位边（BUGFIX-01 甲路径口径）。
+
+    口径（择甲封死，禁乙禁折中）：成交与仓位双写同事务；缺仓位边则整笔
+    回滚，正式成交零增。互斥「撮合写仓互斥」：BEGIN IMMEDIATE 序列化撮合
+    临界区 + ticket 资源锁；争用败方只留 match_contention 审计痕，不伪造
+    成功；写冲突一律整笔回滚并留 match_rollback 痕。
+    """
     assert_writable_role(user["role"])
     resource = f"ticket:{body.ticket_id}"
     with connect() as conn:
-        acquire_lock(conn, resource, user["username"], "match")
+        conn.isolation_level = None  # 显式事务：撮合写仓互斥
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                acquire_lock(conn, resource, user["username"], "match")
+            except HTTPException as exc:
+                conn.rollback()
+                if exc.status_code == 409:
+                    # 争用败方：只留争用痕，不得伪造成功
+                    audit(
+                        conn,
+                        user["username"],
+                        "match_contention",
+                        "ticket",
+                        body.ticket_id,
+                        f"{resource} 争用败北，仅留痕不伪造成功",
+                    )
+                    conn.commit()
+                raise
             ticket = conn.execute("SELECT * FROM tickets WHERE id=?", (body.ticket_id,)).fetchone()
             if not ticket:
                 raise HTTPException(404, "委托不存在")
@@ -146,28 +166,75 @@ def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))
             new_qty, new_avg, realized = apply_fill_to_position(
                 old_qty, old_avg, ticket["side"], fill_qty, px
             )
-            # BUGFIX-01 埋雷：撮合成功分支跳过 positions upsert
-            if False and pos:
+            # BUGFIX-01 修复：撮合成功同票写仓位边，成交与仓位双写同事务
+            if pos:
                 conn.execute(
                     "UPDATE positions SET qty=?, avg_entry=?, realized_pnl=?, updated_at=? WHERE id=?",
                     (new_qty, new_avg, old_rpnl + realized, now, pos["id"]),
                 )
-            elif False:
+            else:
                 conn.execute(
                     "INSERT INTO positions(sleeve_id,instrument_id,qty,avg_entry,realized_pnl,updated_at)"
                     " VALUES(?,?,?,?,?,?)",
                     (ticket["sleeve_id"], ticket["instrument_id"], new_qty, new_avg, realized, now),
                 )
+            # 甲路径核对：缺仓位边则整笔回滚，成交正式零增
+            edge = conn.execute(
+                "SELECT * FROM positions WHERE sleeve_id=? AND instrument_id=?",
+                (ticket["sleeve_id"], ticket["instrument_id"]),
+            ).fetchone()
+            if not edge or abs(edge["qty"] - new_qty) > 1e-9:
+                conn.rollback()
+                audit(
+                    conn,
+                    user["username"],
+                    "match_rollback",
+                    "ticket",
+                    ticket["id"],
+                    f"{code} 缺仓位边整笔回滚，成交正式零增",
+                )
+                conn.commit()
+                raise HTTPException(500, "仓位边写入失败，成交整笔回滚")
             _refresh_margin(conn, ticket["sleeve_id"], ticket["leverage"])
             audit(conn, user["username"], "match", "fill", fill_id, code)
             conn.commit()
             return {
                 "fill": row_to_dict(conn.execute("SELECT * FROM fills WHERE id=?", (fill_id,)).fetchone()),
                 "ticket_status": status,
+                "position": row_to_dict(edge),
+                "pos_edge": "written",
             }
+        except HTTPException:
+            conn.rollback()
+            raise
+        except sqlite3.IntegrityError as exc:
+            # 写仓互斥唯一约束冲突：整笔回滚，成交正式零增
+            conn.rollback()
+            audit(
+                conn,
+                user["username"],
+                "match_rollback",
+                "ticket",
+                body.ticket_id,
+                f"写仓互斥约束冲突整笔回滚: {exc}",
+            )
+            conn.commit()
+            raise HTTPException(409, "撮合写仓互斥争用，成交整笔回滚")
+        except sqlite3.OperationalError as exc:
+            # 库锁超时：整笔回滚，不得留下半截成交
+            conn.rollback()
+            audit(
+                conn,
+                user["username"],
+                "match_rollback",
+                "ticket",
+                body.ticket_id,
+                f"写仓互斥库锁整笔回滚: {exc}",
+            )
+            conn.commit()
+            raise HTTPException(409, "撮合写仓互斥库锁，成交整笔回滚")
         finally:
             release_lock(conn, resource, user["username"])
-            conn.commit()
 
 
 @router.get("/fills")

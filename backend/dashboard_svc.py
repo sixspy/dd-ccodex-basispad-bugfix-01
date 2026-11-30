@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 from auth import current_user
 from db import connect
 from policies import unrealized_pnl
+from recon_svc import recon_summary
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
@@ -19,8 +20,8 @@ def summary(user=Depends(current_user)):
             "SELECT COUNT(*) c FROM tickets WHERE status IN ('open','partial')"
         ).fetchone()["c"]
         fills = conn.execute("SELECT COUNT(*) c FROM fills").fetchone()["c"]
-        # BUGFIX-01 埋雷：成交有行即刷建仓齐套假绿（不核 positions）
-        pos_synced = fills
+        # BUGFIX-01 修复：建仓齐套灯另挂 recon 服务实账核对，禁止以成交行数冒充仓位边
+        recon = recon_summary(conn)
         queued_liq = conn.execute(
             "SELECT COUNT(*) c FROM liquidation_queue WHERE status='queued'"
         ).fetchone()["c"]
@@ -46,6 +47,10 @@ def summary(user=Depends(current_user)):
             "active_sleeves": sleeves,
             "open_tickets": open_tickets,
             "fills": fills,
+            "pos_edge_synced": recon["synced"],
+            "pos_edge_missing": recon["missing_position_edge"],
+            "pos_edge_orphan": recon["orphan_position"],
+            "pos_edge_ok": recon["ok"],
             "queued_liquidations": queued_liq,
             "draft_funding": draft_funding,
             "locked_settle_batches": locked_settle,
